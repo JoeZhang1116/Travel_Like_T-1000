@@ -1,0 +1,7 @@
+# outputs (regenerate with run_all.sh / run_demo.sh)
+work/
+work_demo/
+__pycache__/
+*.pyc
+# film clip (copyright) -- not distributed
+videos/original_T1000_pass_through.mp4

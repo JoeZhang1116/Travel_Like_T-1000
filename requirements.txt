@@ -1,0 +1,7 @@
+opencv-python>=4.8
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7    # only for the debug curves
+torch>=2.1         # t1000.py: Mask R-CNN person prior (GPU recommended, CPU works but slow)
+torchvision>=0.16
+imageio-ffmpeg     # bundled ffmpeg binary -> H.264 output (a system ffmpeg is used if present)
