@@ -60,29 +60,3 @@ def valid_mask(H, src_size, dst_size):
     w, h = src_size
     ones = np.full((h, w), 255, np.uint8)
     return cv2.warpPerspective(ones, H, dst_size, flags=cv2.INTER_NEAREST, borderValue=0) > 0
-
-
-def smooth_homographies(Hs, win=5):
-    """Temporal smoothing of the homography entries (normalised H[2,2]=1). Removes high-frequency
-    registration noise but keeps the (wanted) compensation of slow hand shake small: use a small window."""
-    if win <= 1 or len(Hs) < 3:
-        return list(Hs)
-    A = np.stack([H / H[2, 2] for H in Hs]).reshape(len(Hs), 9)
-    k = np.ones(win) / win
-    pad = np.pad(A, ((win // 2, win - 1 - win // 2), (0, 0)), mode="edge")
-    S = np.stack([np.convolve(pad[:, j], k, mode="valid") for j in range(9)], 1)
-    return [s.reshape(3, 3) for s in S]
-
-
-def common_crop(Hs, size, margin=2):
-    """Largest axis-aligned rectangle (approx.) that is valid in all warped frames -> (x0, y0, x1, y1)."""
-    w, h = size
-    corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
-    x0, y0, x1, y1 = 0.0, 0.0, float(w), float(h)
-    for H in Hs:
-        c = cv2.perspectiveTransform(corners, H).reshape(-1, 2)
-        x0 = max(x0, c[0, 0], c[3, 0])
-        x1 = min(x1, c[1, 0], c[2, 0])
-        y0 = max(y0, c[0, 1], c[1, 1])
-        y1 = min(y1, c[2, 1], c[3, 1])
-    return int(np.ceil(x0)) + margin, int(np.ceil(y0)) + margin, int(np.floor(x1)) - margin, int(np.floor(y1)) - margin

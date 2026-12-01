@@ -47,7 +47,7 @@ bash run_all.sh            # 所有组 -> work/<person>_<n>/；额外参数会�
 每组输出：`result.mp4`（成片）、`result_annotated.mp4`（每帧标 before/generated/after）、`join_slowmo.mp4`（衔接处 1/3 速）、
 `debug/`（`1_plates` plate 与计数图、`2_fence` 栅栏各步 + 中心线、`3_person` 切点两端的 mask/inpaint/光流、
 `3_walk` 速度曲线与切点、步态周期代价曲线、走路循环、整条时间轴上的轨迹图（before/生成/after 是否连续），
-`3_slice` 栅栏格子划分图与 frontness 图（slice 模式），`4_transition` 每 3 帧的 9 宫格中间结果 + `schedules.png`、`transition_contact_sheet.png`、`run.json` 全部参数和指标）。
+`3_slice` 栅栏格子划分图与 frontness 图（slice 模式），`4_transition` 每 3 帧的 9 宫格中间结果（walk 模式另有 `schedules.png`；morph/slice 的时间曲线见 `slides/S10_schedules.png`）、`transition_contact_sheet.png`、`run.json` 全部参数和指标）。
 `cache/` 里缓存了 Mask R-CNN 结果和单应性，第二次运行约 45 s。
 
 **`slides/`（做 PPT 用的中间产物，每组都有，`slides/README.md` 有每张图的中文说明）：**
@@ -96,7 +96,7 @@ bash run_all.sh            # 所有组 -> work/<person>_<n>/；额外参数会�
 | `bar_mask.py` | HSV 阈值（或 `--bar-color blackhat`：V 通道 black-hat）→ 形态学 → Canny → Hough → 每条线回贴 mask 求中心/宽度/长度 → 参数化栏杆 mask；`--mask-mode lattice`：形态学重建取整片栅栏（像素级）。可单独运行 | Color seg, Morphology, Edge, Hough |
 | `person_mask.py` | 背景减除（Lab 距离）+ HSV 去阴影 + 开闭运算 + 连通域 + 填洞 | Binary analysis / CCL |
 | `effects.py` | r(t) 调度、dilation/erosion、ring 填充（chrome / extrude / flat）、图层合成 | Morphology, Edge（Sobel 求法向） |
-| `process.py` | **主程序**：串起以上模块，自动找关键帧段，输出处理后的帧和全部 debug 图 | — |
+| `process.py` | 单段视频 / 合成 demo 的主程序：串起以上模块，自动找关键帧段，输出处理后的帧和全部 debug 图 | — |
 | `glue.py` | 帧 → 视频：处理过的帧覆盖原帧；可左右对比、可拷回原音轨 | — |
 | `hsv_picker.py` | 调栏杆的 HSV 范围（滑条窗口，或给一个 ROI 自动建议） | Color models |
 | `compare.py` | 多组输出拼成对比图（消融实验用） | — |
@@ -104,6 +104,9 @@ bash run_all.sh            # 所有组 -> work/<person>_<n>/；额外参数会�
 | `run_demo.sh` | 在合成场景上把整条流程跑一遍 | — |
 | `t1000.py` | **真实素材主程序**：before/after 两段衔接 + 生成穿越段（见上） | 全部 |
 | `align.py` | SIFT + RANSAC 单应性配准（稳像 + 两段对齐） | Features, RANSAC, Homography |
+| `walk.py` | 人的几何（脚 / 中心 / 身高）、速度、切点检测、步态周期、Hermite 轨迹、相似变换 | — |
+| `slides.py` | slides 素材：每一步的带标题图（S00–S13）、9 宫格过程视频、`slides/README.md` 说明 | — |
+| `utils.py` | 公共小工具（I/O、中值背景、overlay / panel / 曲线图） | — |
 | `person_dl.py` | torchvision Mask R-CNN 人物先验（只当粗 mask / ROI 用） | — |
 | `video_io.py` | 读整段视频、H.264 输出（系统 ffmpeg 或 imageio-ffmpeg） | — |
 | `run_all.sh` | 对 `videos/` 里每一组跑 `t1000.py` | — |

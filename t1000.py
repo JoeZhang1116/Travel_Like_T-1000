@@ -190,9 +190,8 @@ def fine_person(frame, plate, prior, bars, behind, pp, bar_w, dbg=None, tag="", 
 
 
 def person_geometry(mask):
-    ys, xs = np.nonzero(mask)
-    top, bot = np.percentile(ys, 0.5), np.percentile(ys, 99.5)
-    return {"top": float(top), "bot": float(bot), "cx": float(xs.mean()), "h": float(bot - top)}
+    bot, cx, h, top = mask_geometry(mask)
+    return {"top": float(top), "bot": float(bot), "cx": float(cx), "h": float(h)}
 
 
 def similarity_A_to_B(gA, gB):
@@ -334,12 +333,10 @@ def save_debug_panel(C, k, comp_in, P, d, res, title):
     cv2.imwrite(os.path.join(C.tdir, f"frame_{k:03d}.png"), pnl)
 
 
-def transition_walk(C, a):
-    """Gait-driven transition (see walk.py): real walk loop from 'before', replayed along a planned trajectory
-    through the fence, bars dilate / erode around the crossing, liquid metal reforms into the 'after' person."""
-    fps, W, H = C.fps, C.W, C.H
-    wdir = ensure_dir(os.path.join(C.dbg, "3_walk"))
-    # ---- geometry / speed of the person over both clips (coarse prior is enough here)
+def find_cuts(C, a):
+    """Cut points from the person's image speed (coarse prior is enough): 'before' at the end of sustained walking,
+    'after' --hold-sec before the person walks away (overridable with --before-end / --after-start).
+    Returns smoothed geometry, speed and walking threshold of both clips, and (ia, ib, walk start of 'after')."""
     Gp = np.array([mask_geometry(m > 127) for m in C.pri_pre])
     Gq = np.array([mask_geometry(m > 127) for m in C.pri_post])
     Gps, Gqs = smooth_series(Gp), smooth_series(Gq)
@@ -348,9 +345,24 @@ def transition_walk(C, a):
     bw, thr_q = find_walk_start(sp_q)
     if a.before_end is not None:
         ia = a.before_end % len(C.pre)
-    ib = max(0, bw - int(round(a.hold_sec * fps)))
+    ib = max(0, bw - int(round(a.hold_sec * C.fps)))
     if a.after_start is not None:
         ib = a.after_start % len(C.post)
+    return Gps, Gqs, sp_p, sp_q, thr_p, thr_q, ia, ib, bw
+
+
+def soft(m, s=0.8):
+    """Anti-aliased float matte of a binary mask."""
+    return cv2.GaussianBlur(m.astype(np.float32), (0, 0), s)
+
+
+def transition_walk(C, a):
+    """Gait-driven transition (see walk.py): real walk loop from 'before', replayed along a planned trajectory
+    through the fence, bars dilate / erode around the crossing, liquid metal reforms into the 'after' person."""
+    fps, W, H = C.fps, C.W, C.H
+    wdir = ensure_dir(os.path.join(C.dbg, "3_walk"))
+    # ---- geometry / speed of the person over both clips (coarse prior is enough here)
+    Gps, Gqs, sp_p, sp_q, thr_p, thr_q, ia, ib, bw = find_cuts(C, a)
     w0 = walk_start_before(sp_p, ia, thr_p)
     print(f"[walk] before: walking {w0}..{ia} (thr {thr_p:.1f} px/f), dropping {len(C.pre) - 1 - ia} standing "
           f"frames; after: walk starts at {bw} (thr {thr_q:.1f}), cut at {ib}")
@@ -529,18 +541,7 @@ def transition_slice(C, a):
     fps, W, H = C.fps, C.W, C.H
     sdir = ensure_dir(os.path.join(C.dbg, "3_slice"))
     S = C.slides
-    # ---- cuts: 'before' at the end of sustained walking, 'after' --hold-sec before walking away
-    Gp = np.array([mask_geometry(m > 127) for m in C.pri_pre])
-    Gq = np.array([mask_geometry(m > 127) for m in C.pri_post])
-    Gps, Gqs = smooth_series(Gp), smooth_series(Gq)
-    sp_p, sp_q = speed(Gps, ~np.isnan(Gp[:, 0])), speed(Gqs, ~np.isnan(Gq[:, 0]))
-    ia, thr_p = find_before_cut(sp_p)
-    bw, thr_q = find_walk_start(sp_q)
-    if a.before_end is not None:
-        ia = a.before_end % len(C.pre)
-    ib = max(0, bw - int(round(a.hold_sec * fps)))
-    if a.after_start is not None:
-        ib = a.after_start % len(C.post)
+    Gps, Gqs, sp_p, sp_q, thr_p, thr_q, ia, ib, bw = find_cuts(C, a)
     n = int(round((a.trans_sec or 3.5) * fps))
     a_src = [reflect_index(ia + 1 + j, min(ia + 1, len(C.pre) - 1), len(C.pre) - 1) for j in range(n)]
     b_src = [reflect_index(ib - n + j, 0, max(ib - 1, 0)) for j in range(n)]
@@ -626,41 +627,34 @@ def transition_slice(C, a):
 
     # ---- slides: person masks, cells / ordering
     crop = sl.bbox(U, 30, (H, W), aspect=0.5)
-    rowA = sl.fig_person(S, "A", C.pre[a_src[0]], stA, fullA, visA, True, C.pp.diff_thresh, crop)
-    rowB = sl.fig_person(S, "B", C.post[ib], stB, fullB, visB, False, C.pp.diff_thresh, crop)
-    S.save("S08_person_mask.png", sl.titled(sl.grid([sl.titled(rowA, "A: before (behind the bars)", 0.7),
-                                                     sl.titled(rowB, "B: after (in front)", 0.7)], 1),
-                                            "Person mask: background subtraction + morphology + CCL"),
-           "人体掩膜：Mask R-CNN 粗先验限定范围；与 clean plate 在 Lab 空间求距离并阈值化（HSV 亮度比 + 色调/饱和度差判定阴影并去除）；"
-           "开运算去噪；（栏杆后的人）减去栏杆和 black-hat 检出的横杆遮挡；用横/竖矩形结构元闭运算桥接被栏杆切开的身体；"
-           "取最大连通域并填洞。")
+    sl.fig_person_masks(S, (C.pre[a_src[0]], stA, fullA), (C.post[ib], stB, fullB), C.pp.diff_thresh, crop,
+                        "A: before (behind the bars)", "B: after (in front)")
     st_map = np.where(U, np.clip(t_start[cells], 0, 1), np.nan)
     t1 = [sl.tile(C.Bm, "fence mask B", 200, crop=crop),
-          sl.tile(sl._ov(cv2.cvtColor(C.Bm, cv2.COLOR_GRAY2BGR), (sep > 0) & (C.Bm == 0), (0, 200, 255), 1.0),
+          sl.tile(overlay(cv2.cvtColor(C.Bm, cv2.COLOR_GRAY2BGR), (sep > 0) & (C.Bm == 0), (0, 200, 255), 1.0),
                   "bars extended", 200, "dilate 1x401 + fitted lines", crop=crop),
           sl.tile(cv2.dilate(sep, np.ones((3, 3), np.uint8)) == 0, "complement", 200, crop=crop),
           sl.tile(cell_col, f"CCL -> {len(present)} cells", 200, "4-connectivity", crop=crop),
           sl.tile(sl.heat(f, 0, 1, cv2.COLORMAP_JET, U), "distance transform", 200, "frontness of the body",
                   crop=crop),
-          sl.tile(sl._ov(cell_col // 3, seed, (0, 255, 0), 1.0), "seeds: front-most px / cell", 200, crop=crop),
+          sl.tile(overlay(cell_col // 3, seed, (0, 255, 0), 1.0), "seeds: front-most px / cell", 200, crop=crop),
           sl.tile(sl.heat(st_map, 0, 1, cv2.COLORMAP_TURBO, U), "start time per cell", 200,
                   "blue early -> red late", crop=crop)]
     S.save("S09_cells_and_order.png", sl.titled(sl.arrow_row(t1), "Fence cells (connected components) and pass order"),
            "分格与穿越顺序：竖杆用 1x401 竖直线结构元膨胀并沿拟合中心线延长到整幅高度（封闭底部没有横杆的开口），取补集后做连通域标记（CCL），每个格子是一个独立区域；对 before 人体做距离变换得到"
            "\"前凸程度\"（身体中线最靠前、先穿过），每格取最靠前的像素作为种子，并换算成每格开始穿越的时刻（加随机延迟）。")
 
-    def soft(m, s=0.8):
-        return cv2.GaussianBlur(m.astype(np.float32), (0, 0), s)
-
     bar_band = cv2.dilate(C.Bm, ell(2 * int(round(a.r_max)) + 1)) > 0       # fence dilated by r_max
     er_max = int(round(a.r_max + C.vbar_w / 2 + 1))                          # erodes the whole band away
-    key_t = [0.1, 0.22, 0.34, 0.46, 0.58, 0.7, 0.82, 0.94]
-    key_j = sorted({int(np.argmin(np.abs(ts - k))) for k in key_t})
-    matrix = {k: [] for k in ("R", "K", "E", "M", "CH", "res")}
+    rec = sl.TransitionRecorder(
+        S, ts, crop, lambda j, t: f"生成第 {j + 1}/{n} 帧（t={t:.2f}）的全部中间结果：before 原帧、按格相似变换后的 after 人、"
+        "已到达的格子、测地膨胀得到的已穿越区域 R、栏杆膨胀进身体的接触带 K、深度图及其形态学梯度（褶皱）、金属掩膜（边缘 = R − 腐蚀(R)，"
+        "加上已穿过身体上的栏杆压痕 = 膨胀后的栏杆带 ∩ R；收尾阶段整体被逐步腐蚀，压痕\"愈合\"）、HSV 金属层、最终合成。",
+        C.tdir, a.debug_every,
+        rows=[("R", "geodesic dilation R"), ("K", "fence dilated into body K"), ("M", "metal mask grey->white: eroded"),
+              ("CH", "HSV chrome layer"), ("res", "result")])
     trans, tiles = [], []
     R = np.zeros((H, W), bool)
-    gw = 230
-    vw = None
     for j, t in enumerate(ts):
         fa_i, fb_i = a_src[j], b_src[j]
         frA, frB = C.pre[fa_i], C.post[fb_i]
@@ -773,66 +767,30 @@ def transition_slice(C, a):
         vCH = np.clip(CH * w[..., None], 0, 255).astype(np.uint8)
         vC = (cell_col * np.where(started[cells] & U, 1.0, 0.25)[..., None]).astype(np.uint8)
         vB = np.clip(front * fal[..., None], 0, 255).astype(np.uint8)
-        tl = [sl.tile(frA, "A: real 'before' frame", gw, f"src frame {fa_i}", crop=crop),
-              sl.tile(vB, "B: similarity warp per cell", gw, f"depth gamma {np.mean(gams) if gams else 0:.2f}",
-                      crop=crop),
-              sl.tile(vC, "fence cells (CCL)", gw, f"reached: {int((started[present]).sum())}/{len(present)}",
-                      crop=crop),
-              sl.tile(vR, "R = dilate(R, disk) & cell", gw, f"geodesic dilation r={sj}px, red=new", crop=crop),
-              sl.tile(vK, "K = dilate(fence, disk r) & A", gw, f"bars sink into body, r={rc if K.any() else 0}px",
-                      crop=crop),
-              sl.tile(vG, "depth map + morph. gradient", gw, "white: crease = dilate-erode", crop=crop),
-              sl.tile(vM, "metal = K|edge|imprint|crease", gw, f"edge = R - erode(R); erode r={er}", crop=crop),
-              sl.tile(vCH, "HSV chrome layer", gw, "S x0.12, V gamma, weighted", crop=crop),
-              sl.tile(res, f"result  t={t:.2f}", gw, f"generated {j + 1}/{n}", crop=crop)]
-        gimg = sl.grid(tl, 3)
-        gimg = cv2.copyMakeBorder(gimg, 0, gimg.shape[0] % 2, 0, gimg.shape[1] % 2, cv2.BORDER_CONSTANT,
-                                  value=(255, 255, 255))
-        if vw is None:
-            vw = VideoWriter(os.path.join(S.dir, "process_grid.mp4"), 10, (gimg.shape[1], gimg.shape[0]))
-        vw.write(gimg)
-        if j in key_j:
-            S.save(f"S12_step_{j:03d}.png", gimg,
-                   f"生成第 {j + 1}/{n} 帧（t={t:.2f}）的全部中间结果：before 原帧、按格相似变换后的 after 人、已到达的格子、"
-                   "测地膨胀得到的已穿越区域 R、栏杆膨胀进身体的接触带 K、深度图及其形态学梯度（褶皱）、金属掩膜（边缘 = R − 腐蚀(R)，"
-                   "加上已穿过身体上的栏杆压痕 = 膨胀后的栏杆带 ∩ R；收尾阶段整体被逐步腐蚀，压痕\"愈合\"）、HSV 金属层、最终合成。")
-            tw = 150
-            matrix["R"].append(sl.tile(vR, f"t={t:.2f}", tw, crop=crop))
-            matrix["K"].append(sl.tile(vK, f"r={rc if K.any() else 0}", tw, crop=crop))
-            matrix["M"].append(sl.tile(vM, f"erode {er}", tw, crop=crop))
-            matrix["CH"].append(sl.tile(vCH, "", tw, crop=crop))
-            matrix["res"].append(sl.tile(res, f"frame {j + 1}", tw, crop=crop))
-        if a.debug_every and j % a.debug_every == 0:
-            cv2.imwrite(os.path.join(C.tdir, f"frame_{j:03d}.png"), gimg)
+        rK = rc if K.any() else 0
+        rec.add(j, [(frA, "A: real 'before' frame", f"src frame {fa_i}"),
+                    (vB, "B: similarity warp per cell", f"depth gamma {np.mean(gams) if gams else 0:.2f}"),
+                    (vC, "fence cells (CCL)", f"reached: {int((started[present]).sum())}/{len(present)}"),
+                    (vR, "R = dilate(R, disk) & cell", f"geodesic dilation r={sj}px, red=new"),
+                    (vK, "K = dilate(fence, disk r) & A", f"bars sink into body, r={rK}px"),
+                    (vG, "depth map + morph. gradient", "white: crease = dilate-erode"),
+                    (vM, "metal = K|edge|imprint|crease", f"edge = R - erode(R); erode r={er}"),
+                    (vCH, "HSV chrome layer", "S x0.12, V gamma, weighted"),
+                    (res, f"result  t={t:.2f}", f"generated {j + 1}/{n}")], t,
+                {"R": (vR, f"t={t:.2f}"), "K": (vK, f"r={rK}"), "M": (vM, f"erode {er}"), "CH": (vCH, ""),
+                 "res": (res, f"frame {j + 1}")})
         if j % max(1, n // 8) == 0:
             tiles.append(label(cv2.resize(res, (W // 3, H // 3)), f"{j}"))
-    vw.close()
-    S.note("process_grid.mp4", "过程视频（10 fps）：生成段每一帧的 9 宫格中间结果，与 S12 相同布局，适合放在 slides 中播放。")
-    rows = []
-    for key, name in (("R", "geodesic dilation R"), ("K", "fence dilated into body K"),
-                      ("M", "metal mask grey->white: eroded"), ("CH", "HSV chrome layer"), ("res", "result")):
-        r = sl.arrow_row(matrix[key], gap=18)
-        lab_ = np.full((r.shape[0], 190, 3), 255, np.uint8)
-        y = r.shape[0] // 2
-        for k_, part in enumerate(name.split(" ", 1)):
-            cv2.putText(lab_, part, (4, y + 18 * k_), sl.FONT, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
-        rows.append(np.hstack([lab_, r]))
-    S.save("S11_transition_ops_over_time.png",
-           sl.titled(sl.grid(rows, 1), "Transition: morphological operators over time (columns = time)"),
-           "穿栏过程中各形态学算子随时间的演化（每列一个时刻）：第一行已穿越区域 R 的测地膨胀（红 = 本帧新增，绿 = 种子）；"
-           "第二行栏杆掩膜膨胀进身体的接触带 K（半径逐渐增大）；第三行金属掩膜（灰 = 腐蚀前，白 = 腐蚀后；包括液态前沿、"
-           "已穿过身体上的栏杆压痕和褶皱，收尾时用逐渐增大的圆盘结构元腐蚀直至消失）；"
-           "第四行 HSV 金属层；第五行最终结果。")
+    rec.close("Transition: morphological operators over time (columns = time)",
+              "穿栏过程中各形态学算子随时间的演化（每列一个时刻）：第一行已穿越区域 R 的测地膨胀（红 = 本帧新增，绿 = 种子）；"
+              "第二行栏杆掩膜膨胀进身体的接触带 K（半径逐渐增大）；第三行金属掩膜（灰 = 腐蚀前，白 = 腐蚀后；包括液态前沿、"
+              "已穿过身体上的栏杆压痕和褶皱，收尾时用逐渐增大的圆盘结构元腐蚀直至消失）；第四行 HSV 金属层；第五行最终结果。")
     cv2.imwrite(os.path.join(C.dbg, "transition_contact_sheet.png"), np.hstack(tiles))
-    plot_curves(os.path.join(C.tdir, "schedules.png"), np.arange(n),
-                [(np.clip(sched["theta"], 0, 1), "fence plane depth theta"), (sched["front_frac"], "passed fraction"),
-                 (sched["seam"], "seam strength"), (gbase, "background A->B")],
-                title="Slice transition schedules", xlabel="generated frame")
     mp = np.array(sched["metal_px"], float)
     plot_curves(os.path.join(S.dir, "S10_schedules.png"), np.arange(n) + 1,
                 [(sched["front_frac"], "passed fraction |R| / |U| (geodesic dilation)"),
                  (np.array(sched["bar_dilate_r"]) / max(a.r_max, 1), "fence dilation radius / r_max"),
-                 (np.array(sched["erode_r"]) / (a.edge_w + 1), "metal erosion radius / max"),
+                 (np.array(sched["erode_r"]) / max(er_max, 1), "metal erosion radius / max"),
                  (mp / max(mp.max(), 1), "metal mask area (normalised)"),
                  (sched["seam"], "depth offset between cells (seams)")],
                 title="Transition schedules", xlabel="generated frame")
@@ -857,8 +815,8 @@ def transition_slice(C, a):
     print(f"[slice] sideways offset between the clips {gB[1] - gA[1]:+.0f} px -> 'after' person shifted by "
           f"{dx0:+.0f} px, absorbed into the walk-away (after frames {ib}..{k_end})")
     C.thumbs["cells"] = (cell_col, "fence cells (CCL)")
-    C.thumbs["person"] = (sl._ov(C.pre[a_src[0]], fullA, (0, 255, 0)), "person mask")
-    C.thumbs["trans"] = (trans[key_j[len(key_j) // 2]], "transition (generated)")
+    C.thumbs["person"] = (overlay(C.pre[a_src[0]], fullA, (0, 255, 0)), "person mask")
+    C.thumbs["trans"] = (trans[rec.key_j[len(rec.key_j) // 2]], "transition (generated)")
     C.crop = crop
     info = {"mode": "slice", "dx0": dx0, "after_override": override, "A_sources": [int(min(a_src)), int(max(a_src))],
             "B_sources": [int(min(b_src)), int(max(b_src))], "after_walk_start": int(bw), "n": n,
@@ -878,7 +836,7 @@ def transition_morph(C, a):
       * fence over the body: signed morphology r(t) -- DILATE the bars into the body (liquid-metal ring), then
         ERODE them until they vanish inside the body (person now in front)."""
     fps, W, H = C.fps, C.W, C.H
-    S_ = C.slides
+    S = C.slides
     ia = -1 if a.before_end is None else a.before_end
     ib = 0 if a.after_start is None else a.after_start
     ia, ib = ia % len(C.pre), ib % len(C.post)
@@ -891,9 +849,9 @@ def transition_morph(C, a):
     A_ext, _ = person_layer(C, ia, True)
     B_ext, _ = person_layer(C, ib, False)
     gA, gB = person_geometry(fullA), person_geometry(fullB)
-    S, s = similarity_A_to_B(gA, gB)
-    aA = cv2.warpAffine(fullA.astype(np.uint8) * 255, S, (W, H)) > 127
-    A_al = cv2.warpAffine(A_ext, S, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    Msim, s = similarity_A_to_B(gA, gB)
+    aA = cv2.warpAffine(fullA.astype(np.uint8) * 255, Msim, (W, H)) > 127
+    A_al = cv2.warpAffine(A_ext, Msim, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     n_tr = max(8, int(round((a.trans_sec or 1.4) * fps)))
     ts = (np.arange(n_tr) + 1) / (n_tr + 1)
     u_of = lambda t: np.clip((t - 0.06) / 0.88, 0, 1)
@@ -906,22 +864,16 @@ def transition_morph(C, a):
              "chrome": [float(a.body_chrome * np.sin(np.pi * smoothstep(0.05, 0.95, t)) ** 2) for t in ts],
              "anchorA": [float(1 - smoothstep(0.0, 0.14, t)) for t in ts],
              "anchorB": [float(smoothstep(0.86, 1.0, t)) for t in ts]}
-    Sinv = cv2.invertAffineTransform(S)
+    Sinv = cv2.invertAffineTransform(Msim)
 
     # ---- slides: person masks, morph inputs (layers, alignment, flow, signed distance)
     crop = sl.bbox(cv2.dilate((fullA | fullB | aA).astype(np.uint8), ell(41)) > 0, 20, (H, W), aspect=0.5)
-    rowA = sl.fig_person(S_, "A", frA, stA, fullA, visA, True, C.pp.diff_thresh, crop)
-    rowB = sl.fig_person(S_, "B", frB, stB, fullB, visB, False, C.pp.diff_thresh, crop)
-    S_.save("S08_person_mask.png", sl.titled(sl.grid([sl.titled(rowA, "A: last 'before' frame (behind the bars)", 0.7),
-                                                      sl.titled(rowB, "B: first 'after' frame (in front)", 0.7)], 1),
-                                             "Person mask: background subtraction + morphology + CCL"),
-            "人体掩膜：Mask R-CNN 粗先验限定范围；与 clean plate 在 Lab 空间求距离并阈值化（HSV 亮度比 + 色调/饱和度差判定阴影并去除）；"
-            "开运算去噪；（栏杆后的人）减去栏杆和 black-hat 检出的横杆遮挡；用横/竖矩形结构元闭运算桥接被栏杆切开的身体；"
-            "取最大连通域并填洞。")
+    sl.fig_person_masks(S, (frA, stA, fullA), (frB, stB, fullB), C.pp.diff_thresh, crop,
+                        "A: last 'before' frame (behind the bars)", "B: first 'after' frame (in front)")
     F0 = dis_flow(A_al, B_ext, aA | fullB)
     sdA, sdB = sdf(aA), sdf(fullB)
     hidden = fullA & ~visA
-    t9 = [sl.tile(sl._ov(frA, hidden, (0, 0, 255), 0.7), "A: hidden strips (red)", 190, "full mask - visible",
+    t9 = [sl.tile(overlay(frA, hidden, (0, 0, 255), 0.7), "A: hidden strips (red)", 190, "full mask - visible",
                   crop=crop),
           sl.tile(np.where(fullA[..., None], A_ext, 0), "A layer: strips filled", 190, "from visible person px",
                   crop=crop),
@@ -934,17 +886,20 @@ def transition_morph(C, a):
           sl.tile(sl.heat(sdB, -40, 40, cv2.COLORMAP_JET), "signed distance B", 190, crop=crop),
           sl.tile(sl.heat(0.5 * sdA + 0.5 * sdB, -40, 40, cv2.COLORMAP_JET), "0.5 sdA + 0.5 sdB", 190,
                   "zero level = in-between silhouette", crop=crop)]
-    S_.save("S09_morph_layers.png", sl.titled(sl.grid([sl.arrow_row(t9[:4]), sl.arrow_row(t9[4:])], 1),
+    S.save("S09_morph_layers.png", sl.titled(sl.grid([sl.arrow_row(t9[:4]), sl.arrow_row(t9[4:])], 1),
                                               "Morph inputs: person layers, similarity alignment, optical flow, SDF"),
             "Morph 的输入：A（before 最后一帧，栏杆后）被栏杆挡住的竖条只用可见的人体像素最近邻填充；用剪影的高度、顶部、"
             "水平中心求相似变换把 A 对齐到 B；对齐后的 A 与 B 之间求 DIS 稠密光流（高斯平滑、幅值截断，HSV 可视化：色相 = 方向，"
             "亮度 = 大小）；两者剪影的有符号距离场（距离变换：内正外负），线性插值后的零等值线就是中间形状。")
 
+    rec = sl.TransitionRecorder(
+        S, ts, crop, lambda j, t: f"生成第 {j + 1}/{n_tr} 帧（t={t:.2f}）的全部中间结果：冻结的 before / after 帧、SDF 插值剪影、"
+        "沿光流对齐的颜色 morph、split warp（身体被栏杆挤开）、液态金属化、栏杆有符号形态学（r>0 膨胀 / r<0 腐蚀；青 = 长出的环，"
+        "红 = 被腐蚀掉的栏杆）、环的金属填充、最终合成。",
+        C.tdir, a.debug_every,
+        rows=[("al", "SDF silhouette"), ("M", "fence signed morphology"), ("split", "split warp"),
+              ("metal", "liquid metal layer"), ("res", "result")])
     trans = []
-    key_t = [0.1, 0.22, 0.34, 0.46, 0.58, 0.7, 0.82, 0.94]
-    key_j = sorted({int(np.argmin(np.abs(ts - k))) for k in key_t})
-    matrix = {k: [] for k in ("al", "M", "split", "metal", "res")}
-    vw, gw = None, 230
     Bb = C.Bb
     for k, t in enumerate(ts):
         g = sched["geom"][k]
@@ -981,65 +936,32 @@ def transition_morph(C, a):
         vRing = np.zeros((H, W, 3), np.uint8)
         if d["ring"].any() and "fill" in d:
             vRing = np.where(d["ring"][..., None], np.clip(d["fill"], 0, 255), 0).astype(np.uint8)
-        tl = [sl.tile(frA, "A: frozen 'before' frame", gw, f"frame {ia}", crop=crop),
-              sl.tile(frB, "B: frozen 'after' frame", gw, f"frame {ib}", crop=crop),
-              sl.tile(vS, "SDF-interpolated silhouette", gw, f"beta={sched['appear'][k]:.2f}", crop=crop),
-              sl.tile(vCol, "flow-aligned colour morph", gw, f"similarity g={g:.2f}", crop=crop),
-              sl.tile(vSplit, "split warp: body around bars", gw, f"q={q:.1f}px", crop=crop),
-              sl.tile(comp_in, "liquid metal (chrome)", gw, f"amount {sched['chrome'][k]:.2f}", crop=crop),
-              sl.tile(vM, f"fence: {op} r={r:+.1f}px", gw, "cyan=grown ring, red=eroded", crop=crop),
-              sl.tile(vRing, "chrome fill of the ring", gw, "DT height -> Sobel normals", crop=crop),
-              sl.tile(res, f"result  t={t:.2f}", gw, f"generated {k + 1}/{n_tr}", crop=crop)]
-        gimg = sl.grid(tl, 3)
-        gimg = cv2.copyMakeBorder(gimg, 0, gimg.shape[0] % 2, 0, gimg.shape[1] % 2, cv2.BORDER_CONSTANT,
-                                  value=(255, 255, 255))
-        if vw is None:
-            vw = VideoWriter(os.path.join(S_.dir, "process_grid.mp4"), 10, (gimg.shape[1], gimg.shape[0]))
-        vw.write(gimg)
-        if k in key_j:
-            S_.save(f"S12_step_{k:03d}.png", gimg,
-                    f"生成第 {k + 1}/{n_tr} 帧（t={t:.2f}）的全部中间结果：冻结的 before / after 帧、SDF 插值剪影、沿光流对齐的颜色 morph、"
-                    "split warp（身体被栏杆挤开）、液态金属化、栏杆有符号形态学（r>0 膨胀 / r<0 腐蚀；青 = 长出的环，红 = 被腐蚀掉的栏杆）、"
-                    "环的金属填充、最终合成。")
-            tw = 150
-            matrix["al"].append(sl.tile(vS, f"t={t:.2f}", tw, crop=crop))
-            matrix["M"].append(sl.tile(vM, f"{op} {r:+.1f}", tw, crop=crop))
-            matrix["split"].append(sl.tile(vSplit, f"q={q:.1f}", tw, crop=crop))
-            matrix["metal"].append(sl.tile(comp_in, f"chrome {sched['chrome'][k]:.2f}", tw, crop=crop))
-            matrix["res"].append(sl.tile(res, f"frame {k + 1}", tw, crop=crop))
-        if a.debug_every and k % a.debug_every == 0:
-            cv2.imwrite(os.path.join(C.tdir, f"frame_{k:03d}.png"), gimg)
-    vw.close()
-    S_.note("process_grid.mp4", "过程视频（10 fps）：生成段每一帧的 9 宫格中间结果，与 S12 相同布局，适合放在 slides 中播放。")
-    rows = []
-    for key, name in (("al", "SDF silhouette"), ("M", "fence signed morphology"), ("split", "split warp"),
-                      ("metal", "liquid metal layer"), ("res", "result")):
-        r_ = sl.arrow_row(matrix[key], gap=18)
-        lab_ = np.full((r_.shape[0], 190, 3), 255, np.uint8)
-        y = r_.shape[0] // 2
-        for k_, part in enumerate(name.split(" ", 1)):
-            cv2.putText(lab_, part, (4, y + 18 * k_), sl.FONT, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
-        rows.append(np.hstack([lab_, r_]))
-    S_.save("S11_transition_ops_over_time.png",
-            sl.titled(sl.grid(rows, 1), "Morph transition: operators over time (columns = time)"),
-            "Morph 过程中各步骤随时间的演化（每列一个时刻）：第一行 SDF 插值的剪影（A 的形状逐渐变成 B）；第二行栏杆的有符号形态学"
-            "（前半段水平线结构元膨胀，栏杆\"长进\"身体，青色为长出的环；后半段椭圆结构元腐蚀，红色为被腐蚀掉、人已在前面的部分）；"
-            "第三行 split warp（身体被竖杆挤开）；第四行液态金属化；第五行最终结果。")
-    plot_curves(os.path.join(S_.dir, "S10_schedules.png"), np.arange(n_tr) + 1,
+        rec.add(k, [(frA, "A: frozen 'before' frame", f"frame {ia}"),
+                    (frB, "B: frozen 'after' frame", f"frame {ib}"),
+                    (vS, "SDF-interpolated silhouette", f"beta={sched['appear'][k]:.2f}"),
+                    (vCol, "flow-aligned colour morph", f"similarity g={g:.2f}"),
+                    (vSplit, "split warp: body around bars", f"q={q:.1f}px"),
+                    (comp_in, "liquid metal (chrome)", f"amount {sched['chrome'][k]:.2f}"),
+                    (vM, f"fence: {op} r={r:+.1f}px", "cyan=grown ring, red=eroded"),
+                    (vRing, "chrome fill of the ring", "DT height -> Sobel normals"),
+                    (res, f"result  t={t:.2f}", f"generated {k + 1}/{n_tr}")], t,
+                {"al": (vS, f"t={t:.2f}"), "M": (vM, f"{op} {r:+.1f}"), "split": (vSplit, f"q={q:.1f}"),
+                 "metal": (comp_in, f"chrome {sched['chrome'][k]:.2f}"), "res": (res, f"frame {k + 1}")})
+    rec.close("Morph transition: operators over time (columns = time)",
+              "Morph 过程中各步骤随时间的演化（每列一个时刻）：第一行 SDF 插值的剪影（A 的形状逐渐变成 B）；第二行栏杆的有符号形态学"
+              "（前半段水平线结构元膨胀，栏杆\"长进\"身体，青色为长出的环；后半段椭圆结构元腐蚀，红色为被腐蚀掉、人已在前面的部分）；"
+              "第三行 split warp（身体被竖杆挤开）；第四行液态金属化；第五行最终结果。")
+    plot_curves(os.path.join(S.dir, "S10_schedules.png"), np.arange(n_tr) + 1,
                 [(np.array(sched["r"]) / max(a.r_max, 1), "fence radius r / r_max (>0 dilate, <0 erode)"),
                  (sched["geom"], "similarity A->B (position, scale)"), (sched["appear"], "SDF / colour blend beta"),
                  (np.array(sched["split"]) / max(max(sched["split"]), 1e-6), "split warp q (normalised)"),
                  (np.array(sched["chrome"]) / max(a.body_chrome, 1e-6), "liquid metal amount (normalised)")],
                 title="Morph transition schedules", xlabel="generated frame")
-    S_.note("S10_schedules.png", "时间曲线：栏杆半径 r（>0 膨胀，<0 腐蚀）、相似变换进度、SDF/颜色混合系数 β、split warp 宽度、"
+    S.note("S10_schedules.png", "时间曲线：栏杆半径 r（>0 膨胀，<0 腐蚀）、相似变换进度、SDF/颜色混合系数 β、split warp 宽度、"
                                  "金属化程度随生成帧的变化。")
-    plot_curves(os.path.join(C.tdir, "schedules.png"), np.arange(n_tr),
-                [(np.array(sched["r"]) / max(a.r_max, 1), "r / r_max"), (sched["geom"], "geometry"),
-                 (sched["appear"], "appearance"), (sched["chrome"], "chrome")],
-                title="Morph schedules", xlabel="generated frame")
     C.thumbs["cells"] = (flow_viz(F0), "optical flow A->B")
-    C.thumbs["person"] = (sl._ov(frA, fullA, (0, 255, 0)), "person mask")
-    C.thumbs["trans"] = (trans[key_j[len(key_j) // 2]], "transition (generated)")
+    C.thumbs["person"] = (overlay(frA, fullA, (0, 255, 0)), "person mask")
+    C.thumbs["trans"] = (trans[rec.key_j[len(rec.key_j) // 2]], "transition (generated)")
     C.crop = crop
     info = {"mode": "morph", "A": gA, "B": gB, "scale": s}
     return trans, ia, ib, sched, info

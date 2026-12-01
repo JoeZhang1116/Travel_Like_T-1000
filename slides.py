@@ -14,7 +14,7 @@ import os
 import cv2
 import numpy as np
 
-from utils import ensure_dir, to_bgr
+from utils import ensure_dir, overlay, to_bgr
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
@@ -57,8 +57,8 @@ def _pad_h(tiles):
             for t in tiles]
 
 
-def arrow_row(tiles, gap=34, op=None):
-    """Tiles left to right joined by arrows (op: list of short labels written above each arrow)."""
+def arrow_row(tiles, gap=34):
+    """Tiles left to right joined by arrows."""
     tiles = _pad_h(tiles)
     h = tiles[0].shape[0]
     out = [tiles[0]]
@@ -140,13 +140,6 @@ class Slides:
 
 
 # ============================================================================ stage figures
-def _ov(img, m, col, a=0.5):
-    out = img.copy()
-    m = m.astype(bool)
-    out[m] = (out[m] * (1 - a) + np.array(col) * a).astype(np.uint8)
-    return out
-
-
 def fig_inputs(S, pre0, pre_cut, post_cut, post_end, ia, ib, n_pre, n_post):
     t = [tile(pre0, "before clip: frame 0", 260), tile(pre_cut, f"before cut: frame {ia}/{n_pre - 1}", 260),
          tile(post_cut, f"after cut: frame {ib}", 260), tile(post_end, f"after clip: frame {n_post - 1}", 260)]
@@ -176,7 +169,7 @@ def fig_registration(S, ref, raw, reg, excl):
         inl = [m for m, ok in zip(good, msk.ravel()) if ok]
     rng = np.random.default_rng(0)
     show = [inl[i] for i in rng.permutation(len(inl))[:120]]
-    mv = cv2.drawMatches(_ov(raw, excl > 0, (255, 0, 255), 0.35), k1, ref, k2, show, None,
+    mv = cv2.drawMatches(overlay(raw, excl > 0, (255, 0, 255), 0.35), k1, ref, k2, show, None,
                          matchColor=(0, 255, 0), flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS)
     bg = excl == 0                                  # exposure differs between the clips -> match the means
     norm = lambda g: np.clip(g.astype(np.float32) * (g2[bg].mean() + 1) / (g[bg].mean() + 1), 0, 255)
@@ -194,7 +187,7 @@ def fig_registration(S, ref, raw, reg, excl):
 
 
 def fig_plate(S, samples, count, plate):
-    t = [tile(_ov(f, e, (255, 0, 255), 0.55), f"frame {i}: person excluded", 220) for i, f, e in samples]
+    t = [tile(overlay(f, e, (255, 0, 255), 0.55), f"frame {i}: person excluded", 220) for i, f, e in samples]
     t.append(tile(heat(count, 0, None, cv2.COLORMAP_VIRIDIS), "# valid samples / pixel", 220))
     t.append(tile(plate, "masked median = clean plate", 220))
     img = arrow_row(t)
@@ -232,7 +225,6 @@ def fig_blackhat(S, img, k, thr, vmax):
 
 
 def fig_fence(S, img, raw, clean, marker, lattice, open_k, close_k, marker_len, dbg_fence):
-    from bar_mask import reconstruct_lattice  # noqa (documented operator)
     n, lab = cv2.connectedComponents((clean > 0).astype(np.uint8), connectivity=8)
     rng = np.random.default_rng(1)
     pal = rng.integers(60, 255, (n, 3)).astype(np.uint8)
@@ -241,10 +233,10 @@ def fig_fence(S, img, raw, clean, marker, lattice, open_k, close_k, marker_len, 
     t = [tile(raw, "black-hat threshold", 200),
          tile(clean, f"open {open_k}x{open_k} + close {close_k}x{close_k}", 200, "remove specks, fill gaps"),
          tile(cc, f"connected components: {n - 1}", 200, "8-connectivity"),
-         tile(_ov(cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR), marker > 0, (0, 0, 255), 0.9),
+         tile(overlay(cv2.cvtColor(clean, cv2.COLOR_GRAY2BGR), marker > 0, (0, 0, 255), 0.9),
               f"markers: opening 1x{marker_len}", 200, "only long vertical runs survive"),
          tile(lattice, "reconstruction: keep CCs", 200, "with marker density >= 0.25"),
-         tile(_ov(img, lattice > 0, (0, 0, 255), 0.6), "final fence mask", 200)]
+         tile(overlay(img, lattice > 0, (0, 0, 255), 0.6), "final fence mask", 200)]
     row1 = arrow_row(t)
     extra = []
     for f, ttl in (("03_edges.png", "Canny edges"), ("04_hough_lines.png", "Hough lines (v / h)"),
@@ -264,18 +256,18 @@ def fig_fence(S, img, raw, clean, marker, lattice, open_k, close_k, marker_len, 
                "用于确定栏杆宽度与之后的分格。")
 
 
-def fig_person(S, name, frame, st, full, vis, behind, diff_thresh, crop):
-    t = [tile(_ov(frame, st["prior"], (255, 0, 255)), "coarse prior (Mask R-CNN)", 200, crop=crop),
+def _person_row(frame, st, full, behind, diff_thresh, crop):
+    t = [tile(overlay(frame, st["prior"], (255, 0, 255)), "coarse prior (Mask R-CNN)", 200, crop=crop),
          tile(heat(st["dist"], 0, 3 * diff_thresh), "Lab distance to plate", 200, crop=crop),
-         tile(_ov(cv2.cvtColor((st["raw"] * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), st["shadow"], (255, 0, 255), 0.8),
+         tile(overlay(cv2.cvtColor((st["raw"] * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), st["shadow"], (255, 0, 255), 0.8),
               f"threshold > {diff_thresh:.0f}", 200, "magenta: shadow (HSV ratio test)", crop=crop),
          tile(st["open"], "AND roi, opening", 200, "removes noise", crop=crop)]
     if behind:
-        t.append(tile(_ov(cv2.cvtColor((st["minus_occl"] * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), st["occl"],
+        t.append(tile(overlay(cv2.cvtColor((st["minus_occl"] * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR), st["occl"],
                           (0, 0, 255), 0.5), "minus occluders", 200, "red: bars + black-hat", crop=crop))
     t.append(tile(st["close"], f"closing {st['close_k']}x1, 1x{st['close_k']}", 200,
                   "bridges the bar gaps", crop=crop))
-    t.append(tile(_ov(frame, full, (0, 255, 0)), "largest CC + fill holes", 200, crop=crop))
+    t.append(tile(overlay(frame, full, (0, 255, 0)), "largest CC + fill holes", 200, crop=crop))
     return arrow_row(t)
 
 
@@ -300,3 +292,62 @@ def fig_filmstrip(S, seq, tags, step, crop):
     img = grid(t, 12)
     S.save("S13_output_filmstrip.png", titled(img, "Output sequence (red frame = generated)"),
            "最终输出序列的胶片条（红框 = 生成帧），可以看出 before → 生成段 → after 的连续过程。")
+
+
+def fig_person_masks(S, A, B, diff_thresh, crop, title_a, title_b):
+    """S08: mask steps of the 'before' person A (behind the bars) and the 'after' person B.
+    A, B = (frame, steps dict from fine_person, full silhouette)."""
+    rowA = _person_row(A[0], A[1], A[2], True, diff_thresh, crop)
+    rowB = _person_row(B[0], B[1], B[2], False, diff_thresh, crop)
+    S.save("S08_person_mask.png", titled(grid([titled(rowA, title_a, 0.7), titled(rowB, title_b, 0.7)], 1),
+                                         "Person mask: background subtraction + morphology + CCL"),
+           "人体掩膜：Mask R-CNN 粗先验限定范围；与 clean plate 在 Lab 空间求距离并阈值化（HSV 亮度比 + 色调/饱和度差判定阴影并去除）；"
+           "开运算去噪；（栏杆后的人）减去栏杆和 black-hat 检出的横杆遮挡；用横/竖矩形结构元闭运算桥接被栏杆切开的身体；"
+           "取最大连通域并填洞。")
+
+
+class TransitionRecorder:
+    """Intermediate maps of every generated frame: a 3x3 grid per frame -> process_grid.mp4 (10 fps),
+    S12_step_XXX.png at the key times, debug panels, and small tiles for the S11 over-time matrix."""
+    KEY_T = (0.1, 0.22, 0.34, 0.46, 0.58, 0.7, 0.82, 0.94)
+
+    def __init__(self, S, ts, crop, step_caption, debug_dir=None, debug_every=0, rows=()):
+        from video_io import VideoWriter
+        self._VW = VideoWriter
+        self.S, self.crop, self.caption = S, crop, step_caption
+        self.key_j = sorted({int(np.argmin(np.abs(np.asarray(ts) - k))) for k in self.KEY_T})
+        self.debug_dir, self.debug_every = debug_dir, debug_every
+        self.rows = list(rows)                    # [(key, label)] rows of the S11 matrix
+        self.matrix = {k: [] for k, _ in self.rows}
+        self.vw = None
+
+    def is_key(self, j):
+        return j in self.key_j
+
+    def add(self, j, tiles, t, matrix_tiles=None, w=230):
+        """tiles: 9 x (img, title, sub); matrix_tiles: {row key: (img, title)} (only used at key frames)."""
+        g = grid([tile(im, ttl, w, sub, crop=self.crop) for im, ttl, sub in tiles], 3)
+        g = cv2.copyMakeBorder(g, 0, g.shape[0] % 2, 0, g.shape[1] % 2, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        if self.vw is None:
+            self.vw = self._VW(os.path.join(self.S.dir, "process_grid.mp4"), 10, (g.shape[1], g.shape[0]))
+        self.vw.write(g)
+        if self.is_key(j):
+            self.S.save(f"S12_step_{j:03d}.png", g, self.caption(j, t))
+            for k, (im, ttl) in (matrix_tiles or {}).items():
+                self.matrix[k].append(tile(im, ttl, 150, crop=self.crop))
+        if self.debug_dir and self.debug_every and j % self.debug_every == 0:
+            cv2.imwrite(os.path.join(self.debug_dir, f"frame_{j:03d}.png"), g)
+
+    def close(self, matrix_title, matrix_caption):
+        if self.vw is not None:
+            self.vw.close()
+        self.S.note("process_grid.mp4", "过程视频（10 fps）：生成段每一帧的 9 宫格中间结果，与 S12 相同布局，适合放在 slides 中播放。")
+        rows = []
+        for key, name in self.rows:
+            r = arrow_row(self.matrix[key], gap=18)
+            lab = np.full((r.shape[0], 190, 3), 255, np.uint8)
+            y = r.shape[0] // 2
+            for i, part in enumerate(name.split(" ", 1)):
+                cv2.putText(lab, part, (4, y + 18 * i), FONT, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+            rows.append(np.hstack([lab, r]))
+        self.S.save("S11_transition_ops_over_time.png", titled(grid(rows, 1), matrix_title), matrix_caption)

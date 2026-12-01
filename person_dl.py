@@ -14,7 +14,6 @@ import numpy as np
 class PersonDetector:
     def __init__(self, device=None, score_thresh=0.5):
         import torch
-        import torchvision
         from torchvision.models.detection import MaskRCNN_ResNet50_FPN_V2_Weights, maskrcnn_resnet50_fpn_v2
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
